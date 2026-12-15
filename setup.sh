@@ -79,8 +79,11 @@ install_packages() {
       warn "  ${AUR_INSTALL[*]}"
       return 1
     fi
-    note "Installing from AUR with $AUR_HELPER: ${AUR_INSTALL[*]}"
-    "$AUR_HELPER" -S --needed --noconfirm "${AUR_INSTALL[@]}"
+    # AUR packages are mutable third-party build recipes. Leave the helper's
+    # own review prompts intact so the user can inspect each PKGBUILD and its
+    # install() script before building software that handles keyboard input.
+    note "Reviewing AUR packages with $AUR_HELPER (inspect PKGBUILDs when prompted): ${AUR_INSTALL[*]}"
+    "$AUR_HELPER" -S --needed "${AUR_INSTALL[@]}"
   fi
 }
 
@@ -101,7 +104,15 @@ configure_profile() {
     cp -- "$file" "$backup"
     note "  Backed up existing profile to $backup"
   fi
-  cat > "$file" <<'EOF'
+
+  # Write to a unique temp file created exclusively in the same directory,
+  # then atomically rename it into place. This keeps a crash or concurrent
+  # writer from leaving a half-written profile, and mv replaces a symlink
+  # itself rather than following it, so a pre-planted link cannot redirect the
+  # write outside $dir.
+  local tmp
+  tmp="$(mktemp "$dir/.profile.XXXXXXXX")"
+  cat > "$tmp" <<'EOF'
 [Groups/0]
 # Group Name
 Name=Default
@@ -121,6 +132,7 @@ Name=rime
 [GroupOrder]
 0=Default
 EOF
+  mv -f -- "$tmp" "$file"
   note "  ✓ Wrote $file with keyboard-us + rime"
 }
 

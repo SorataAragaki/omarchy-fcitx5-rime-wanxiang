@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 
 import gi
 
@@ -248,10 +249,30 @@ def read_file(path):
 
 
 def write_file(path, content):
-    temporary = path + ".fcitx5-panel.tmp"
-    with open(temporary, "w", encoding="utf-8") as handle:
-        handle.write(content)
-    os.replace(temporary, path)
+    """Atomically replace path via a unique, exclusively-created temp file.
+
+    mkstemp uses O_CREAT|O_EXCL with a random suffix in the target directory,
+    so concurrent writers cannot collide and a pre-planted symlink cannot
+    redirect the write. os.replace is same-filesystem and atomic, and it
+    replaces a symlink itself rather than following it. The temp file is
+    removed if anything fails so a crash cannot leave a half-written target.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(
+        prefix=".fcitx5-panel-", suffix=".tmp", dir=directory
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def read_pinyin_scheme():
