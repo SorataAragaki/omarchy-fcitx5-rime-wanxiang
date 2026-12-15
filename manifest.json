@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "fcitx5-rime-wanxiang",
   "name": "Fcitx5 Rime Wanxiang",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "author": "SorataAragaki",
   "license": "MIT",
   "description": "Fcitx5 + Rime Wanxiang control from the Omarchy bar: English (US) and Zhongzhou Rhyme input, Wanxiang schemes, theme preview, redeploy and updater",

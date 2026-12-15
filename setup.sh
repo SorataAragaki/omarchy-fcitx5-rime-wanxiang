@@ -100,8 +100,21 @@ configure_profile() {
 
   mkdir -p "$dir"
   if [[ -f $file ]]; then
-    local backup="$file.bak.$(date +%Y%m%d-%H%M%S)"
-    cp -- "$file" "$backup"
+    # Create the backup as a uniquely named, exclusively created file in the
+    # same directory. The random mktemp suffix stays unique even for repeat
+    # runs within the same second, so an earlier backup is never overwritten.
+    # Fail closed on any error: never go on to replace a profile we could not
+    # back up.
+    local backup
+    if ! backup="$(mktemp "$dir/profile.bak.$(date +%Y%m%d-%H%M%S).XXXXXXXX")"; then
+      warn "Could not create a unique backup in $dir; aborting to protect your configuration"
+      return 1
+    fi
+    if ! cat -- "$file" > "$backup"; then
+      warn "Could not write backup $backup; aborting to protect your configuration"
+      rm -f -- "$backup"
+      return 1
+    fi
     note "  Backed up existing profile to $backup"
   fi
 
