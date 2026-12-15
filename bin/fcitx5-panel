@@ -1,0 +1,431 @@
+#!/usr/bin/python3
+"""Small Fcitx5 control surface for the Omarchy bar widget.
+
+Reads the controller over the session bus and prints one compact JSON object.
+Every mutating command validates its argument against what Fcitx5 (or the
+theme/rime directories) actually offer, and talks to Fcitx5 through D-Bus only:
+nothing here is ever passed to a shell.
+"""
+
+import configparser
+import glob
+import json
+import os
+import re
+import shutil
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+BUS = "org.fcitx.Fcitx5"
+CONTROLLER_PATH = "/controller"
+CONTROLLER_IFACE = "org.fcitx.Fcitx.Controller1"
+RIME_PATH = "/rime"
+RIME_IFACE = "org.fcitx.Fcitx.Rime1"
+CLASSICUI_URI = "fcitx://config/addon/classicui"
+
+NO_START = Gio.DBusCallFlags.NO_AUTO_START
+THEME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+THEME_COLOR = re.compile(r"^#[0-9A-Fa-f]{3,8}$")
+ALGEBRA_RULE = re.compile(r"(wanxiang_algebra:/[^/\s#]+/)([^\s#]+)")
+
+# Keep this in sync with wanxiang's set_input_types.lua. The values are the
+# exact rule names used in wanxiang_algebra.yaml.
+PINYIN_SCHEMES = (
+    ("pinyin", "全拼"),
+    ("zrm", "自然码"),
+    ("flypy", "小鹤双拼"),
+    ("sogou", "搜狗双拼"),
+    ("mspy", "微软双拼"),
+    ("znabc", "智能ABC"),
+    ("ziguang", "紫光双拼"),
+    ("gbpy", "国标双拼"),
+    ("pyjj", "拼音加加"),
+    ("lxsq", "乱序17"),
+    ("wxsp", "万象双拼"),
+    ("sdpy", "首道双拼"),
+    ("ltsp", "蓝天双拼"),
+    ("dnsp", "大牛双拼"),
+    ("zrlong", "自然龙"),
+    ("hxlong", "汉心龙"),
+)
+PINYIN_BY_CODE = dict(PINYIN_SCHEMES)
+PINYIN_NAMES = {name for _, name in PINYIN_SCHEMES}
+RIME_CUSTOM_FILES = (
+    "wanxiang.custom.yaml",
+    "wanxiang_mixedcode.custom.yaml",
+    "wanxiang_reverse.custom.yaml",
+    "wanxiang_abbrev.custom.yaml",
+    "wanxiang_phrase.custom.yaml",
+)
+
+
+def bus():
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def call(connection, method, args=None, path=CONTROLLER_PATH, iface=CONTROLLER_IFACE, timeout=1500):
+    return connection.call_sync(
+        BUS, path, iface, method, args, None, NO_START, timeout, None
+    ).unpack()
+
+
+def clip(value, limit=80):
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text[:limit]
+
+
+def config_dir():
+    env = os.environ
+    home = env.get("HOME") or os.path.expanduser("~")
+    fcitx_home = env.get("FCITX_CONFIG_HOME")
+    if fcitx_home:
+        base = fcitx_home if os.path.isabs(fcitx_home) else os.path.join(os.getcwd(), fcitx_home)
+        return os.path.normpath(base)
+    xdg_home = env.get("XDG_CONFIG_HOME") or ".config"
+    if not os.path.isabs(xdg_home):
+        xdg_home = os.path.join(home, xdg_home)
+    return os.path.normpath(os.path.join(xdg_home, "fcitx5"))
+
+
+def data_dirs():
+    env = os.environ
+    home = env.get("HOME") or os.path.expanduser("~")
+    dirs = [env.get("XDG_DATA_HOME") or os.path.join(home, ".local/share")]
+    dirs.extend((env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"))
+    return [d for d in dirs if d]
+
+
+def theme_names():
+    names = []
+    for base in data_dirs():
+        directory = os.path.join(base, "fcitx5", "themes")
+        try:
+            entries = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for name in entries:
+            if not THEME_NAME.match(name):
+                continue
+            theme_dir = os.path.join(directory, name)
+            if os.path.isfile(os.path.join(theme_dir, "theme.conf")) and name not in names:
+                names.append(name)
+    return names
+
+
+def theme_config_path(name):
+    for base in data_dirs():
+        path = os.path.join(base, "fcitx5", "themes", name, "theme.conf")
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def theme_info(name):
+    """Read a theme's palette from theme.conf for the side preview panel."""
+    validate_theme(name)
+    path = theme_config_path(name)
+    if not path:
+        raise RuntimeError("theme config not found")
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(path, encoding="utf-8")
+    except (OSError, configparser.Error):
+        raise RuntimeError("cannot read theme config")
+
+    def colour(section, key, fallback):
+        value = parser.get(section, key, fallback="")
+        return value if THEME_COLOR.match(value) else fallback
+
+    return {
+        "ok": True,
+        "theme": name,
+        "background": colour("InputPanel/Background", "Color", "#1a1b26"),
+        "border": colour("InputPanel/Background", "BorderColor", "#292e42"),
+        "text": colour("InputPanel", "NormalColor", "#a9b1d6"),
+        "highlight": colour("InputPanel/Highlight", "Color", "#7aa2f7"),
+        "highlightText": (
+            colour("InputPanel", "HighlightCandidateColor", "")
+            or colour("InputPanel", "HighlightColor", "#1a1b26")
+        ),
+        "menuBackground": colour("Menu/Background", "Color", "#1a1b26"),
+    }
+
+
+def dependency_status():
+    """Report which packages the setup script still needs to install."""
+    fcitx_rime = False
+    for root in ("/usr/lib", "/usr/local/lib", "/lib"):
+        if glob.glob(os.path.join(root, "fcitx5", "librime.so")):
+            fcitx_rime = True
+            break
+    wanxiang = any(
+        os.path.isfile(os.path.join(directory, "wanxiang.schema.yaml"))
+        for directory in pinyin_dirs()
+    )
+    return {
+        "fcitx5": shutil.which("fcitx5") is not None,
+        "fcitx5Rime": fcitx_rime,
+        "wanxiang": wanxiang,
+        "updater": shutil.which("rime-wanxiang-updater") is not None,
+        "configtool": shutil.which("fcitx5-configtool") is not None,
+    }
+
+
+def classicui_config(connection):
+    values, _ = call(connection, "GetConfig", GLib.Variant("(s)", (CLASSICUI_URI,)))
+    return dict(values)
+
+
+def read_theme_file():
+    """Fallback for the short window when Fcitx5 is not on the bus."""
+    path = os.path.join(config_dir(), "conf", "classicui.conf")
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip()
+    except OSError:
+        return ""
+    if values.get("UseDarkTheme", "").lower() in ("true", "1", "yes"):
+        return clip(values.get("DarkTheme") or values.get("Theme") or "", 64)
+    return clip(values.get("Theme") or "", 64)
+
+
+def read_theme(connection):
+    try:
+        return clip(classicui_config(connection).get("Theme") or "", 64)
+    except GLib.Error:
+        return read_theme_file()
+
+
+def as_variant(value):
+    if isinstance(value, bool):
+        return GLib.Variant("b", value)
+    if isinstance(value, int):
+        return GLib.Variant("i", value)
+    return GLib.Variant("s", str(value))
+
+
+def short_state(entry):
+    return {
+        "id": clip(entry[0], 64),
+        "name": clip(entry[1] or entry[0]),
+        "label": clip(entry[4], 16),
+        "language": clip(entry[5], 16),
+    }
+
+
+def pinyin_root():
+    env = os.environ
+    home = env.get("HOME") or os.path.expanduser("~")
+    data_home = env.get("XDG_DATA_HOME") or os.path.join(home, ".local/share")
+    return os.path.normpath(os.path.join(data_home, "fcitx5", "rime"))
+
+
+def pinyin_dirs():
+    root = pinyin_root()
+    dirs = [root, os.path.join(root, "custom")]
+    for base in data_dirs():
+        dirs.append(os.path.join(base, "rime-data", "custom"))
+        dirs.append(os.path.join(base, "rime", "custom"))
+    return [directory for directory in dirs if os.path.isdir(directory)]
+
+
+def read_file(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def write_file(path, content):
+    temporary = path + ".fcitx5-panel.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    os.replace(temporary, path)
+
+
+def read_pinyin_scheme():
+    for directory in pinyin_dirs():
+        content = read_file(os.path.join(directory, RIME_CUSTOM_FILES[0]))
+        if not content:
+            continue
+        match = re.search(r"wanxiang_algebra:/base/([^\s#]+)", content)
+        if match and match.group(1) in PINYIN_NAMES:
+            for code, name in PINYIN_SCHEMES:
+                if name == match.group(1):
+                    return code
+    return ""
+
+
+def status(connection):
+    payload = {
+        "running": False,
+        "current": "",
+        "group": "",
+        "groups": [],
+        "methods": [],
+        "themes": theme_names(),
+        "theme": read_theme(connection),
+        "rime": False,
+        "schema": "",
+        "pinyin": read_pinyin_scheme(),
+        "pinyinSchemes": [{"code": code, "name": name} for code, name in PINYIN_SCHEMES],
+        "updater": shutil.which("rime-wanxiang-updater") is not None,
+        "configtool": shutil.which("fcitx5-configtool") is not None,
+        "deps": dependency_status(),
+    }
+
+    try:
+        available = {item[0]: item for item in call(connection, "AvailableInputMethods")[0]}
+        payload["running"] = True
+        payload["current"] = clip(call(connection, "CurrentInputMethodInfo")[0], 64)
+        payload["group"] = clip(call(connection, "CurrentInputMethodGroup")[0], 64)
+        payload["groups"] = [clip(name, 64) for name in call(connection, "InputMethodGroups")[0]]
+        methods = call(
+            connection,
+            "InputMethodGroupInfo",
+            GLib.Variant("(s)", (payload["group"],)),
+        )[1]
+        payload["methods"] = [short_state(available[method[0]]) for method in methods if method[0] in available]
+        payload["rime"] = any(method["id"] == "rime" for method in payload["methods"])
+    except GLib.Error:
+        return payload
+
+    if payload["rime"]:
+        try:
+            payload["schema"] = clip(call(connection, "GetCurrentSchema", path=RIME_PATH, iface=RIME_IFACE)[0], 40)
+        except GLib.Error:
+            pass
+    return payload
+
+
+def validate_theme(name):
+    if not THEME_NAME.match(name) or name not in theme_names():
+        raise RuntimeError("unknown theme")
+    return name
+
+
+def validate_method(connection, name):
+    available = {item[0] for item in call(connection, "AvailableInputMethods")[0]}
+    group = call(connection, "CurrentInputMethodGroup")[0]
+    methods = {item[0] for item in call(connection, "InputMethodGroupInfo", GLib.Variant("(s)", (group,)))[1]}
+    if name not in available or name not in methods:
+        raise RuntimeError("unknown input method")
+    return name
+
+
+def switch_method(connection, name):
+    validate_method(connection, name)
+    call(connection, "SetCurrentIM", GLib.Variant("(s)", (name,)))
+    return status(connection)
+
+
+def switch_group(connection, name):
+    groups = list(call(connection, "InputMethodGroups")[0])
+    if name not in groups:
+        raise RuntimeError("unknown group")
+    call(connection, "SwitchInputMethodGroup", GLib.Variant("(s)", (name,)))
+    return status(connection)
+
+
+def rime_action(connection, action):
+    if action not in ("deploy", "sync"):
+        raise RuntimeError("unknown rime action")
+    uri = "fcitx://config/addon/rime/" + action
+    call(connection, "SetConfig", GLib.Variant("(sv)", (uri, GLib.Variant("s", ""))))
+    return {"ok": True, "action": action}
+
+
+def apply_theme(connection, name):
+    """Update Fcitx5's live config; SetConfig makes the new theme render at once."""
+    validate_theme(name)
+    values = classicui_config(connection)
+    values["Theme"] = name
+    values["DarkTheme"] = name
+    payload = GLib.Variant("a{sv}", {key: as_variant(value) for key, value in values.items()})
+    call(connection, "SetConfig", GLib.Variant("(sv)", (CLASSICUI_URI, payload)))
+    try:
+        call(connection, "ReloadAddonConfig", GLib.Variant("(s)", ("classicui",)))
+    except GLib.Error:
+        pass
+    return {"ok": True, "theme": name}
+
+
+def switch_pinyin(connection, code):
+    target = PINYIN_BY_CODE.get(code)
+    if not target:
+        raise RuntimeError("unknown pinyin scheme")
+
+    root = pinyin_root()
+    changed = 0
+    for filename in RIME_CUSTOM_FILES:
+        dest = os.path.join(root, filename)
+        source = dest if os.path.isfile(dest) else None
+        if not source:
+            for directory in pinyin_dirs():
+                candidate = os.path.join(directory, filename)
+                if os.path.isfile(candidate):
+                    source = candidate
+                    break
+        if not source:
+            continue
+        content = read_file(source)
+        if content is None:
+            continue
+
+        def replace(match):
+            prefix, name = match.group(1), match.group(2)
+            if name in PINYIN_NAMES:
+                return prefix + target
+            return match.group(0)
+
+        updated = ALGEBRA_RULE.sub(replace, content)
+        if updated != content:
+            write_file(dest, updated)
+            changed += 1
+
+    if changed:
+        rime_action(connection, "deploy")
+    return {"ok": True, "pinyin": code, "changed": changed}
+
+
+def main(argv):
+    if len(argv) < 2:
+        raise RuntimeError("missing command")
+    command = argv[1]
+    connection = bus()
+
+    if command == "status":
+        return status(connection)
+    if command == "switch" and len(argv) == 3:
+        return switch_method(connection, argv[2])
+    if command == "group" and len(argv) == 3:
+        return switch_group(connection, argv[2])
+    if command in ("theme", "theme-preview") and len(argv) == 3:
+        return apply_theme(connection, argv[2])
+    if command == "theme-info" and len(argv) == 3:
+        return theme_info(argv[2])
+    if command == "pinyin" and len(argv) == 3:
+        return switch_pinyin(connection, argv[2])
+    if command in ("deploy", "sync"):
+        return rime_action(connection, command)
+    raise RuntimeError("unknown command")
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv)
+    except Exception as error:  # keep the widget alive on any failure
+        print(json.dumps({"error": clip(error)}, ensure_ascii=False))
+        raise SystemExit(1)
+    print(json.dumps(result, ensure_ascii=False))

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "fcitx5-rime-wanxiang",
+  "name": "Fcitx5 Rime Wanxiang",
+  "version": "2.0.0",
+  "author": "SorataAragaki",
+  "license": "MIT",
+  "description": "Fcitx5 + Rime Wanxiang control from the Omarchy bar: English (US) and Zhongzhou Rhyme input, Wanxiang schemes, theme preview, redeploy and updater",
+  "homepage": "https://github.com/SorataAragaki/omarchy-fcitx5-rime-wanxiang",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Fcitx5 Rime Wanxiang",
+    "description": "Current input method, quick switching, Wanxiang schemes, theme preview with colours from theme.conf, dependency setup and Fcitx5 settings",
+    "category": "Input",
+    "aliases": ["fcitx5", "rime", "wanxiang", "ime", "input-method", "中州韵", "万象拼音"],
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}
